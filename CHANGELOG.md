@@ -4,6 +4,8 @@ What changed in each ArtifactX release, written for players. The newest release 
 
 ## Unreleased
 
+## 1.3.0 — 2026-12-02
+
 ### Added
 - **Trade Finder** (under Explore): pick an item and see which space stations around you sell it and for how much, cheapest or nearest first, with the portal glyphs to get there. Stock and prices are worked out with the game's own rules and your save's difficulty settings, for systems you haven't visited too. Rebuild your game data once to use it.
 - Current System: **Sold at the station** lists what the system's space station trade terminal sells, worked out with the game's own rules, so you can see it before you fly there: the fixed items every station has, this station's own picks and the trade goods of the system's economy. Each item shows its price. Pirate stations aren't included yet. Rebuild your game data once to see it.
