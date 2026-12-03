@@ -25,8 +25,16 @@ public sealed partial class TradeFinderViewModel : ObservableObject
     private ulong? _here;
     private (ulong Start, int Radius)? _searchedFor;
     private CancellationTokenSource? _cancel;
+    /// <summary>Cancelled when the page goes (<see cref="Detach"/>): the search stops and nothing comes back to a page
+    /// that's gone (leaving a finder mid-search kept navigation waiting, the owner, 2026-11-25).</summary>
+    private readonly CancellationTokenSource _life = new();
 
     public TradeFinderViewModel() => Item.Changed += Apply;
+
+    /// <summary>The page went: stops the search (<see cref="_life"/>).</summary>
+    public void Detach() => _life.Cancel();
+
+    private bool Gone => _life.IsCancellationRequested;
 
     /// <summary>The item to buy: everything some station around you sells.</summary>
     public ChoiceFilter Item { get; } = new("Item to buy", 340);
@@ -52,6 +60,7 @@ public sealed partial class TradeFinderViewModel : ObservableObject
     /// <summary>A save the game wrote: a new location searches again around it.</summary>
     public async Task ShowAsync(PlanetSnapshot snapshot)
     {
+        if (Gone) return;
         _saveInputs = snapshot.EquipmentSaveInputs;
         ulong? here = S.ReadSystemAddress(snapshot.Universe);
         if (here == _here && _searchedFor is not null) return;
@@ -62,6 +71,7 @@ public sealed partial class TradeFinderViewModel : ObservableObject
     private async Task SearchAsync()
     {
         _cancel?.Cancel();
+        if (Gone) return;
         if (_here is not ulong start)
         {
             Status = "Load a save to search around where you are.";
@@ -69,9 +79,10 @@ public sealed partial class TradeFinderViewModel : ObservableObject
         }
         int radius = AreaIndex;
         if (_searchedFor == (start, radius)) return;
-        var cancel = _cancel = new CancellationTokenSource();
+        var cancel = _cancel = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
         if (await TradeFinderService.StationsSupportedAsync(_saveInputs) is false)
         {
+            if (cancel.IsCancellationRequested) return;
             Status = "What the stations sell can't be worked out for this save yet (an expedition, or space stations with the older layout). Switch to your main save to search.";
             _found = [];
             Apply();

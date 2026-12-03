@@ -19,6 +19,9 @@ public static class CreaturePinService
 
     public static bool IsPinned(string key) => Pins.Contains(key);
 
+    /// <summary>A copy of the pins, taken on the UI thread, for a search that runs off it.</summary>
+    public static HashSet<string> Snapshot() => new(Pins, StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Pins or unpins; returns whether it is pinned now.</summary>
     public static bool Toggle(string key)
     {

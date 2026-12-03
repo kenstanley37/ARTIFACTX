@@ -20,6 +20,7 @@ public sealed partial class MultiToolFinderPage : Page
         {
             SaveSessionManager.ActiveSessionChanged -= OnSessionChanged;
             FishCatchRecorder.SnapshotSeen -= OnSnapshotSeen;
+            ViewModel.Detach();
         };
         if (SaveSessionManager.IsSaveLoaded) _ = ViewModel.LoadAsync();
     }

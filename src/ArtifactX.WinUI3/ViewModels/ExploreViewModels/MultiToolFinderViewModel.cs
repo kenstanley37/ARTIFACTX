@@ -27,8 +27,16 @@ public sealed partial class MultiToolFinderViewModel : ObservableObject
     private (ulong Start, int Radius)? _searchedFor;
     private CancellationTokenSource? _cancel;
     private bool _quiet;
+    /// <summary>Cancelled when the page goes (<see cref="Detach"/>): the search stops and nothing comes back to a page
+    /// that's gone (leaving a finder mid-search kept navigation waiting, the owner, 2026-11-25).</summary>
+    private readonly CancellationTokenSource _life = new();
 
     public MultiToolFinderViewModel() => Kind.Changed += Apply;
+
+    /// <summary>The page went: stops the search (<see cref="_life"/>).</summary>
+    public void Detach() => _life.Cancel();
+
+    private bool Gone => _life.IsCancellationRequested;
 
     /// <summary>Alien, Experimental, Rifle, Pistol, Starter...</summary>
     public ChoiceFilter Kind { get; } = new("Kind", 200);
@@ -68,6 +76,7 @@ public sealed partial class MultiToolFinderViewModel : ObservableObject
     /// <summary>A save the game wrote: a new location searches again around it.</summary>
     public async Task ShowAsync(PlanetSnapshot snapshot)
     {
+        if (Gone) return;
         _saveInputs = snapshot.EquipmentSaveInputs;
         ulong? here = S.ReadSystemAddress(snapshot.Universe);
         if (here == _here && _searchedFor is not null) return;
@@ -78,6 +87,7 @@ public sealed partial class MultiToolFinderViewModel : ObservableObject
     private async Task SearchAsync()
     {
         _cancel?.Cancel();
+        if (Gone) return;
         if (_here is not ulong start)
         {
             Status = "Load a save to search around where you are.";
@@ -85,9 +95,10 @@ public sealed partial class MultiToolFinderViewModel : ObservableObject
         }
         int radius = AreaIndex;
         if (_searchedFor == (start, radius)) return;
-        var cancel = _cancel = new CancellationTokenSource();
+        var cancel = _cancel = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
         if (await MultiToolFinderService.StationsSupportedAsync(_saveInputs) is false)
         {
+            if (cancel.IsCancellationRequested) return;
             Status = "The station cabinets can't be worked out for this save yet (an expedition, or space stations with the older layout). Switch to your main save to search.";
             _found = [];
             Apply();

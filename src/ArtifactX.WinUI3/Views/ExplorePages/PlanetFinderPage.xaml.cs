@@ -37,7 +37,7 @@ public sealed partial class PlanetFinderPage : Page
     private void OnSnapshotSeen(PlanetSnapshot snapshot) => DispatcherQueue.TryEnqueue(() =>
     {
         LiveStatusTxt.Text = $"Following your game · updated {DateTime.Now:t}";
-        ViewModel.Show(snapshot);
+        _ = ViewModel.ShowAsync(snapshot);
     });
 
     private void OnRecordsChanged(ulong system, int planet) => DispatcherQueue.TryEnqueue(ViewModel.Refresh);

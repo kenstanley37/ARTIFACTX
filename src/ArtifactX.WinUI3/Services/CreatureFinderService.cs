@@ -104,7 +104,7 @@ public static class CreatureFinderService
                 .Where(s => !skipSystems.Contains(s.SystemAddress)).ToList();
             var found = new ConcurrentBag<FoundCreature>();
             int done = 0;
-            Parallel.ForEach(systems, new ParallelOptions { CancellationToken = cancel }, system =>
+            Parallel.ForEach(systems, ArtifactX.Core.Services.BackgroundParallelism.Options(cancel), system =>
             {
                 var planets = new Dictionary<ulong, KnownPlanet?>(); // one record per body, shared by its creatures
                 foreach (var t in TameableCreatureSearch.InSystem(system.SystemAddress, biomes, profiles))
