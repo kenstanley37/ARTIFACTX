@@ -19,7 +19,7 @@
          this back via the generated AssemblyVersion. Bump this AND tag/publish
          a matching GitHub release (vX.Y.Z) for UpdateCheckService to pick up
          the new version - it compares against this, not the other way around. -->
-    <Version>1.2.2</Version>
+    <Version>1.3.0</Version>
     <Platforms>x86;x64;ARM64</Platforms>
     <RuntimeIdentifiers>win-x86;win-x64;win-arm64</RuntimeIdentifiers>
     <PublishProfile>win-$(Platform).pubxml</PublishProfile>
@@ -64,6 +64,8 @@
 
   <ItemGroup>
     <Content Include="Assets\AppIconMark.png" />
+    <!-- Also loose next to the app: MainWindow sets it as the window's taskbar icon (AppWindow.SetIcon). -->
+    <Content Include="Assets\AppIcon.ico" />
     <!-- Open Font License fonts for the visual themes (licences alongside). -->
     <Content Include="Assets\Fonts\*.ttf" />
     <Content Include="Assets\Fonts\*.txt" />

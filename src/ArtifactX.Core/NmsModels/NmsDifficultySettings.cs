@@ -53,6 +53,20 @@ public class NmsDifficultySettings
     /// the owner's Slot 1 (Normal preset): kZ5.?SS = "High", and every stored slot MaxAmount fits the High sizes.
     /// </summary>
     public static readonly string[] InventoryStackLimitsPath = ["vLc", "6f=", "LyC", ":fe", "kZ5", "?SS"];
+
+    /// <summary>
+    /// The save's Item Shop Availability setting ("High", "Normal", "Low"): ItemShopAvailability is index 20 of the same
+    /// block (FB5, wrapping its enum as TYf), five keys after kZ5. Read 2026-11-24 on Slot 1 and Slot 8 (both "Normal");
+    /// Slot 8's station terminal left out exactly what the game's Normal list never sells (StationTradeStock).
+    /// </summary>
+    public static readonly string[] ItemShopAvailabilityPath = ["vLc", "6f=", "LyC", ":fe", "FB5", "TYf"];
+
+    /// <summary>
+    /// The save's Currency Cost setting ("Free", "Cheap", "Normal", "Expensive"): index 19 of the same block (tsk,
+    /// wrapping its enum as Ubk). "Normal" on Slot 1 and Slot 8 (2026-11-24); its TradeBuyPriceMarkupMod (1.5) is
+    /// the factor every non-trade-good buy price on Ialenn's terminals needed (TradePrices).
+    /// </summary>
+    public static readonly string[] CurrencyCostPath = ["vLc", "6f=", "LyC", ":fe", "tsk", "Ubk"];
 }
 
 /// <summary>

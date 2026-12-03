@@ -1,3 +1,4 @@
+using ArtifactX.WinUI3.Controls;
 using ArtifactX.WinUI3.Services;
 using ArtifactX.WinUI3.ViewModels;
 using Microsoft.UI.Text;
@@ -31,10 +32,11 @@ public sealed partial class SettingsPage : Page
         InitializeComponent();
         UpdateCheckService.Changed += OnUpdateCheckChanged;
         Unloaded += (_, _) => UpdateCheckService.Changed -= OnUpdateCheckChanged;
+#if DEBUG
+        PreviewUpdateBtn.Visibility = Visibility.Visible;
+#endif
 
         DailyBackupSwitch.IsOn = UserDatabase.DailyBackups;
-        CaptureLogSwitch.IsOn = ScreenCaptureLogService.Enabled;
-        RefreshCaptureLogStatus();
         foreach (int keep in DataKeepChoices) DataKeepBox.Items.Add(new ComboBoxItem { Content = $"{keep} backups", Tag = keep });
         DataKeepBox.SelectedItem = DataKeepBox.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (int)i.Tag == UserDatabase.BackupsToKeep)
             ?? DataKeepBox.Items[1];
@@ -177,53 +179,6 @@ public sealed partial class SettingsPage : Page
 
     // ---------------------------------------------------------------- user.db
 
-    private void CaptureLog_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        ScreenCaptureLogService.Enabled = CaptureLogSwitch.IsOn;
-        RefreshCaptureLogStatus();
-    }
-
-    private void RefreshCaptureLogStatus()
-    {
-        long bytes = ScreenCaptureLogService.SizeOnDisk();
-        CaptureLogStatusTxt.Text = (bytes == 0 ? "Nothing read yet." : $"The reading log uses {bytes / 1048576.0:0.#} MB (the oldest is removed past 200 MB).")
-            + (PlanetPageReader.Filled > 0 ? $" {PlanetPageReader.Filled} planet{(PlanetPageReader.Filled == 1 ? "" : "s")} filled in from their Discoveries page this session." : "")
-            + (SystemPageReader.Filled > 0 ? $" {SystemPageReader.Filled} system{(SystemPageReader.Filled == 1 ? "" : "s")} filled in from the game's system screens." : "")
-            + (ScreenCaptureLogService.Enabled && !GameProcessMonitorService.IsGameRunning ? " Recording starts when you start No Man's Sky." : "");
-    }
-
-    private async void ManualCaptureSettingsBtn_Click(object sender, RoutedEventArgs e)
-    {
-        ManualCaptureSettingsBtn.IsEnabled = false;
-        try
-        {
-            var result = await ScreenCaptureLogService.CaptureNowAsync();
-            RefreshCaptureLogStatus();
-            CaptureLogStatusTxt.Text = result.Message;
-        }
-        finally
-        {
-            ManualCaptureSettingsBtn.IsEnabled = true;
-        }
-    }
-
-    private void OpenCaptureLog_Click(object sender, RoutedEventArgs e) =>
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = ScreenCaptureLogService.Folder, UseShellExecute = true });
-
-    private async void DeleteCaptureLog_Click(object sender, RoutedEventArgs e)
-    {
-        var confirm = new ContentDialog
-        {
-            Title = "Delete the reading log?",
-            Content = "The log of text read from game screens is removed. What was filled in from it (planet details, markets, creatures...), your saves and other ArtifactX data aren't touched.",
-            PrimaryButtonText = "Delete", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close, XamlRoot = XamlRoot,
-        };
-        if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
-        ScreenCaptureLogService.DeleteAll();
-        RefreshCaptureLogStatus();
-    }
-
     private void DailyBackup_Toggled(object sender, RoutedEventArgs e)
     {
         if (_loading) return;
@@ -301,8 +256,6 @@ public sealed partial class SettingsPage : Page
             FindsService.Reload();
             PlanetWaterService.Reload();
             PlanetDetailsService.Reload();
-            BodyKindsService.Reload();
-            SystemMarketService.Reload();
             FishCatchService.Reload();
             GuidesService.Reload();
             HiddenStationsService.Reload();
@@ -451,36 +404,30 @@ public sealed partial class SettingsPage : Page
 
         if (hasUpdate)
         {
-            UpdateAndRestartBtn.Content = UpdateCheckService.IsInstalled ? "Update and restart" : "Download update on GitHub";
+            UpdateAndRestartBtn.Content = "See what's new and update";
         }
     }
 
     private async void UpdateAndRestart_Click(object sender, RoutedEventArgs e)
     {
-        if (!UpdateCheckService.IsInstalled)
+        if (UpdateCheckService.LastResult is { } result)
+            await UpdateDialog.ShowAsync(XamlRoot, result);
+    }
+
+    /// <summary>Debug builds only: the update window with the newest published release and a pretend download,
+    /// to check how it looks without a real update.</summary>
+    private async void PreviewUpdateWindow_Click(object sender, RoutedEventArgs e)
+    {
+        PreviewUpdateBtn.IsEnabled = false;
+        try
         {
-            if (UpdateCheckService.LastResult?.ReleaseUrl is string url)
-                await Launcher.LaunchUriAsync(new Uri(url));
-            return;
+            var result = await UpdateCheckService.PreviewAsync();
+            if (result.Status == UpdateCheckStatus.UpdateAvailable)
+                await UpdateDialog.ShowAsync(XamlRoot, result, isPreview: true);
+            else
+                UpdateStatusTxt.Text = result.Message;
         }
-
-        UpdateAndRestartBtn.IsEnabled = false;
-        CheckForUpdatesBtn.IsEnabled = false;
-        UpdateProgressBar.Visibility = Visibility.Visible;
-        UpdateProgressBar.Value = 0;
-
-        await UpdateCheckService.DownloadAndRestartAsync(status =>
-        {
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                UpdateStatusTxt.Text = status;
-                UpdateProgressBar.Value = UpdateCheckService.DownloadProgress;
-            });
-        });
-
-        UpdateAndRestartBtn.IsEnabled = true;
-        CheckForUpdatesBtn.IsEnabled = true;
-        UpdateProgressBar.Visibility = Visibility.Collapsed;
+        finally { PreviewUpdateBtn.IsEnabled = true; }
     }
 
     private async void CheckForUpdates_Click(object sender, RoutedEventArgs e)

@@ -62,7 +62,7 @@ public static class CreatureFinderService
                 // A discovery counts only when it is this very creature (same seed), as on Planet Details.
                 var disc = slot.Discovery >= 0 && mine[slot.Discovery].Seed == creature.Seed ? mine[slot.Discovery] : null;
                 string? name = disc?.SpeciesName ?? names.PredictedSpecies(creature, planet.Address);
-                if (name is null || CreatureListService.IsDeleted(planet.SystemAddress, planet.PlanetIndex, name)) continue;
+                if (name is null) continue;
                 var (speciesSeed, genusSeed) = disc is not null ? (disc.SpeciesSeed, disc.GenusSeed)
                     : SpeciesNames.FaunaSeeds(creature.Seed, string.IsNullOrEmpty(creature.SpeciesId) ? creature.Id : creature.SpeciesId,
                         planet.Address, creature.CreatureType, creature.SizeClass);
@@ -104,7 +104,7 @@ public static class CreatureFinderService
                 .Where(s => !skipSystems.Contains(s.SystemAddress)).ToList();
             var found = new ConcurrentBag<FoundCreature>();
             int done = 0;
-            Parallel.ForEach(systems, new ParallelOptions { CancellationToken = cancel }, system =>
+            Parallel.ForEach(systems, ArtifactX.Core.Services.BackgroundParallelism.Options(cancel), system =>
             {
                 var planets = new Dictionary<ulong, KnownPlanet?>(); // one record per body, shared by its creatures
                 foreach (var t in TameableCreatureSearch.InSystem(system.SystemAddress, biomes, profiles))

@@ -33,9 +33,12 @@ public sealed partial class CreatureFinderViewModel : ObservableObject
     private ulong? _here;
     private ulong? _herePlanet;   // the planet the save is on (its packed address), for "You're on this planet"
     private int _discoveryCount = -1;
-    private int _loadVersion;
+    private int _loadVersion, _combineVersion, _applyVersion;
     private bool _quiet;
     private CancellationTokenSource? _searchDelay;
+    /// <summary>Cancelled when the page goes (<see cref="Detach"/>): the nearby search stops and nothing comes back to a
+    /// page that's gone (leaving a finder mid-search kept navigation waiting, the owner, 2026-11-25).</summary>
+    private readonly CancellationTokenSource _life = new();
 
     public CreatureFinderViewModel()
     {
@@ -89,6 +92,16 @@ public sealed partial class CreatureFinderViewModel : ObservableObject
         _ = Task.Delay(250, delay.Token).ContinueWith(_ => Apply(), delay.Token, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
+    /// <summary>The page went: stops everything it started (<see cref="_life"/>).</summary>
+    public void Detach()
+    {
+        _searchDelay?.Cancel();
+        _nearbyCancel?.Cancel();
+        _life.Cancel();
+    }
+
+    private bool Gone => _life.IsCancellationRequested;
+
     public async Task LoadAsync()
     {
         int version = ++_loadVersion;
@@ -102,6 +115,7 @@ public sealed partial class CreatureFinderViewModel : ObservableObject
 
     private async Task ShowAsync(PlanetSnapshot snapshot, int version)
     {
+        if (Gone) return;
         var discoveries = snapshot.Discoveries as JArray;
         ulong? here = S.ReadSystemAddress(snapshot.Universe);
         int planetIndex = (int?)snapshot.Universe?["oZw"]?["jsv"] ?? 0;
@@ -127,13 +141,13 @@ public sealed partial class CreatureFinderViewModel : ObservableObject
         {
             Status = "Reading your other save slots...";
             var others = await KnownPlanetsService.ReadOtherSlotsAsync(folder, slot.SlotId);
-            if (version != _loadVersion) return;
+            if (Gone || version != _loadVersion) return;
             _otherSaves = others;
         }
         Status = "Working out the creatures on every planet you know...";
         var planets = IncludeOtherSlots ? _thisSave.Concat(_otherSaves).ToList() : _thisSave;
         var found = await CreatureFinderService.FindAsync(planets, _discoveries);
-        if (version != _loadVersion) return; // a newer search started meanwhile
+        if (Gone || version != _loadVersion) return; // a newer search started meanwhile
         _saved = found;
         _nearbyFor = null; // the systems to skip changed
         // Which creatures can be pets arrived with catalog format 83; older game data can't answer.
@@ -154,6 +168,7 @@ public sealed partial class CreatureFinderViewModel : ObservableObject
     private async Task SearchNearbyAsync()
     {
         _nearbyCancel?.Cancel();
+        if (Gone) return;
         if (AreaIndex == 0 || _here is not ulong start)
         {
             if (_nearby.Count > 0) { _nearby = new(); _nearbyFor = null; Combine(); }
@@ -161,7 +176,7 @@ public sealed partial class CreatureFinderViewModel : ObservableObject
         }
         int radius = AreaIndex - 1;
         if (_nearbyFor == (start, radius)) return;
-        var cancel = _nearbyCancel = new CancellationTokenSource();
+        var cancel = _nearbyCancel = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
         var skip = _saved.Select(f => f.Planet.SystemAddress).Concat(_thisSave.Select(p => p.SystemAddress)).ToHashSet();
         Status = "Counting the star systems near you...";
         int total = await CreatureFinderService.CountNearbyAsync(start, radius) ?? 0;
@@ -180,28 +195,41 @@ public sealed partial class CreatureFinderViewModel : ObservableObject
         catch (OperationCanceledException) { }
     }
 
-    private void Combine()
+    private void Combine() => _ = CombineAsync();
+
+    /// <summary>The saves' and the nearby creatures together and the pickers' choices, off the UI thread (a nearby
+    /// search can find 200,000), then the list. A newer run drops an older one's result.</summary>
+    private async Task CombineAsync()
     {
-        _found = _saved.Concat(_nearby).ToList();
-        FillChoices();
+        int version = ++_combineVersion;
+        var (saved, nearby) = (_saved, _nearby);
+        var (found, kinds, elements, galaxies) = await Task.Run(() =>
+        {
+            var all = saved.Concat(nearby).ToList();
+            return (all, KindChoices(all), ElementChoices(all), GalaxyChoices(all));
+        });
+        if (Gone || version != _combineVersion) return;
+        _found = found;
+        Kind.Refill("Any kind", kinds);
+        Element.Refill("Any element", elements);
+        Galaxy.Refill("All galaxies", galaxies);
         Apply();
     }
 
     /// <summary>The kind a creature is filtered by: the species id its model comes from, else its own id.</summary>
     private static string KindOf(FoundCreature f) => string.IsNullOrEmpty(f.Creature.SpeciesId) ? f.Creature.Id : f.Creature.SpeciesId;
 
-    private void FillChoices()
-    {
-        Kind.Refill("Any kind", _found.GroupBy(KindOf)
-            .Select(g => (Id: g.Key, Name: ArtifactX.Core.Universe.CreatureKindNames.Name(g.Key), Count: g.Count()))
-            .OrderBy(k => k.Name, StringComparer.CurrentCulture)
-            .Select(k => new ChoiceItem($"{k.Name} ({k.Count:N0})", k.Id)));
-        Element.Refill("Any element", _found.Where(f => f.Battle.Element.Length > 0).GroupBy(f => f.Battle.Element)
-            .OrderBy(g => g.Key, StringComparer.CurrentCulture)
-            .Select(g => new ChoiceItem($"{g.Key} ({g.Count():N0})", g.Key)));
-        Galaxy.Refill("All galaxies", _found.GroupBy(f => f.Planet.Galaxy).OrderBy(g => g.Key)
-            .Select(g => new ChoiceItem($"{PlanetText.GalaxyLabel(g.Key)} ({g.Count():N0})", g.Key.ToString(CultureInfo.InvariantCulture))));
-    }
+    private static List<ChoiceItem> KindChoices(List<FoundCreature> found) => found.GroupBy(KindOf)
+        .Select(g => (Id: g.Key, Name: ArtifactX.Core.Universe.CreatureKindNames.Name(g.Key), Count: g.Count()))
+        .OrderBy(k => k.Name, StringComparer.CurrentCulture)
+        .Select(k => new ChoiceItem($"{k.Name} ({k.Count:N0})", k.Id)).ToList();
+
+    private static List<ChoiceItem> ElementChoices(List<FoundCreature> found) => found.Where(f => f.Battle.Element.Length > 0)
+        .GroupBy(f => f.Battle.Element).OrderBy(g => g.Key, StringComparer.CurrentCulture)
+        .Select(g => new ChoiceItem($"{g.Key} ({g.Count():N0})", g.Key)).ToList();
+
+    private static List<ChoiceItem> GalaxyChoices(List<FoundCreature> found) => found.GroupBy(f => f.Planet.Galaxy).OrderBy(g => g.Key)
+        .Select(g => new ChoiceItem($"{PlanetText.GalaxyLabel(g.Key)} ({g.Count():N0})", g.Key.ToString(CultureInfo.InvariantCulture))).ToList();
 
     /// <summary>Back to the whole list in one click; keeps the sort and save slots.</summary>
     public void ClearFilters()
@@ -219,50 +247,66 @@ public sealed partial class CreatureFinderViewModel : ObservableObject
         Apply();
     }
 
-    private void Apply()
+    private void Apply() => _ = ApplyAsync();
+
+    /// <summary>
+    /// Filters and sorts off the UI thread (a nearby search can find 200,000 creatures), then the first
+    /// <see cref="MaxRows"/> cards. Every setting is read here first; a newer run drops an older one's result.
+    /// </summary>
+    private async Task ApplyAsync()
     {
-        if (_quiet) return;
+        if (_quiet || Gone) return;
+        int version = ++_applyVersion;
         string search = Search.Trim();
         int galaxy = int.TryParse(Galaxy.Value, out int g) ? g : -1;
         // Trait Potential is 0 = C ... 3 = S; "B or better" keeps 1 and up.
-        int minPotential = PotentialIndex;
+        int minPotential = PotentialIndex, size = SizeIndex, discovered = DiscoveredIndex, sort = SortIndex;
+        string element = Element.Value, kind = Kind.Value;
+        var found = _found;
+        ulong? here = _here, herePlanet = _herePlanet;
+        var pins = CreaturePinService.Snapshot();
+        ActiveFilters = new[] { search.Length > 0, kind.Length > 0, element.Length > 0, galaxy >= 0, minPotential > 0, size > 0, discovered > 0 }.Count(on => on);
 
-        var filtered = _found
-            .Where(f => f.Battle.Potential >= minPotential)
-            .Where(f => SizeIndex == 0 || f.Creature.Scale > 0 && f.Creature.SizeClass >= SizeIndex)
-            .Where(f => !Element.IsSet || f.Battle.Element == Element.Value)
-            .Where(f => !Kind.IsSet || KindOf(f) == Kind.Value)
-            .Where(f => galaxy < 0 || f.Planet.Galaxy == galaxy)
-            .Where(f => DiscoveredIndex switch { 1 => !f.Discovered, 2 => f.Discovered, _ => true })
-            .Where(f => search.Length == 0 || Matches(f, search))
-            .Select(f => (Found: f, Distance: _here is ulong here ? NmsPlanets.DistanceLightYears(here, f.Planet.SystemAddress) : null))
-            .ToList();
-
-        // Best first: the chosen stat's class (or the overall potential), then the other classes, then the nearest.
-        static int Total(FoundCreature f) => f.Battle.Stats.Sum(s => s.Class);
-        var ordered = SortIndex switch
+        var (rows, total) = await Task.Run(() =>
         {
-            >= 1 and <= 3 => filtered.OrderByDescending(x => x.Found.Battle.Stats[SortIndex - 1].Class)
-                .ThenByDescending(x => x.Found.Battle.Potential).ThenByDescending(x => Total(x.Found)),
-            4 => filtered.OrderByDescending(x => x.Found.Height).ThenByDescending(x => x.Found.Battle.Potential),
-            5 => filtered.OrderBy(x => x.Distance ?? double.MaxValue).ThenByDescending(x => x.Found.Battle.Potential),
-            _ => filtered.OrderByDescending(x => x.Found.Battle.Potential).ThenByDescending(x => Total(x.Found)),
-        };
-        // Pinned creatures first, whatever the filters, then the best of the rest.
-        var pinned = _found.Where(f => CreaturePinService.IsPinned(CreaturePinService.KeyOf(f.Planet.Address, f.Creature.Seed))).ToList();
-        var rows = pinned
-            .Select(f => new CreatureFinderRowViewModel(f, _here, Distance(f), _herePlanet))
-            .Concat(ordered.ThenBy(x => x.Distance ?? double.MaxValue).Where(x => !pinned.Contains(x.Found)).Take(MaxRows)
-                .Select(x => new CreatureFinderRowViewModel(x.Found, _here, x.Distance, _herePlanet)))
-            .ToList();
-        Results = rows;
-        ResultCount = filtered.Count > MaxRows
-            ? $"Best {MaxRows:N0} of {filtered.Count:N0} creatures"
-            : $"{filtered.Count:N0} of {_found.Count:N0} creatures";
-        ActiveFilters = new[] { search.Length > 0, Kind.IsSet, Element.IsSet, Galaxy.IsSet, PotentialIndex > 0, SizeIndex > 0, DiscoveredIndex > 0 }.Count(on => on);
-    }
+            double? DistanceOf(FoundCreature f) => here is ulong h ? NmsPlanets.DistanceLightYears(h, f.Planet.SystemAddress) : null;
+            var filtered = found
+                .Where(f => f.Battle.Potential >= minPotential)
+                .Where(f => size == 0 || f.Creature.Scale > 0 && f.Creature.SizeClass >= size)
+                .Where(f => element.Length == 0 || f.Battle.Element == element)
+                .Where(f => kind.Length == 0 || KindOf(f) == kind)
+                .Where(f => galaxy < 0 || f.Planet.Galaxy == galaxy)
+                .Where(f => discovered switch { 1 => !f.Discovered, 2 => f.Discovered, _ => true })
+                .Where(f => search.Length == 0 || Matches(f, search))
+                .Select(f => (Found: f, Distance: DistanceOf(f)))
+                .ToList();
 
-    private double? Distance(FoundCreature f) => _here is ulong here ? NmsPlanets.DistanceLightYears(here, f.Planet.SystemAddress) : null;
+            // Best first: the chosen stat's class (or the overall potential), then the other classes, then the nearest.
+            static int Total(FoundCreature f) => f.Battle.Stats.Sum(s => s.Class);
+            var ordered = sort switch
+            {
+                >= 1 and <= 3 => filtered.OrderByDescending(x => x.Found.Battle.Stats[sort - 1].Class)
+                    .ThenByDescending(x => x.Found.Battle.Potential).ThenByDescending(x => Total(x.Found)),
+                4 => filtered.OrderByDescending(x => x.Found.Height).ThenByDescending(x => x.Found.Battle.Potential),
+                5 => filtered.OrderBy(x => x.Distance ?? double.MaxValue).ThenByDescending(x => x.Found.Battle.Potential),
+                _ => filtered.OrderByDescending(x => x.Found.Battle.Potential).ThenByDescending(x => Total(x.Found)),
+            };
+            // Pinned creatures first, whatever the filters, then the best of the rest.
+            var pinned = found.Where(f => pins.Contains(CreaturePinService.KeyOf(f.Planet.Address, f.Creature.Seed))).ToList();
+            var isPinned = new HashSet<FoundCreature>(pinned, ReferenceEqualityComparer.Instance);
+            var shown = pinned.Select(f => (Found: f, Distance: DistanceOf(f)))
+                .Concat(ordered.ThenBy(x => x.Distance ?? double.MaxValue).Where(x => !isPinned.Contains(x.Found)).Take(MaxRows))
+                .ToList();
+            return (shown, filtered.Count);
+        });
+        if (Gone || version != _applyVersion) return;
+        // The cards are made here, on the UI thread: their battle panel makes brushes (a brush made off it crashed the
+        // page, 0x8001010E, 2026-11-25). Only the few hundred shown, so it's quick.
+        Results = rows.Select(x => new CreatureFinderRowViewModel(x.Found, here, x.Distance, herePlanet)).ToList();
+        ResultCount = total > MaxRows
+            ? $"Best {MaxRows:N0} of {total:N0} creatures"
+            : $"{total:N0} of {found.Count:N0} creatures";
+    }
 
     /// <summary>Pins or unpins a card (it moves to or from the top).</summary>
     public void TogglePin(CreatureFinderRowViewModel row)

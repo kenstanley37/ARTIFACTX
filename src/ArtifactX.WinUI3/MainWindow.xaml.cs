@@ -135,8 +135,6 @@ public sealed partial class MainWindow : Window
         GameProcessMonitorService.Start(DispatcherQueue);
         // Where fish are caught is learned from each new save, on every page (FishCatchRecorder).
         FishCatchRecorder.Start(DispatcherQueue);
-        // Off unless turned on in Settings (GitHub #18, step 1).
-        ScreenCaptureLogService.Start();
         ViewModel.IsGameRunning = GameProcessMonitorService.IsGameRunning;
 
         _ = RunStartupUpdateCheckAsync();
@@ -380,6 +378,12 @@ public sealed partial class MainWindow : Window
         IntPtr windowHandle = WindowNative.GetWindowHandle(this);
         WindowId windowId = new WindowId((ulong)windowHandle);
         _appWindow = AppWindow.GetFromWindowId(windowId);
+
+        // The taskbar and Alt-Tab icon, set on the window itself: an unpackaged WinUI 3 window doesn't reliably
+        // take the .exe's ApplicationIcon (owner saw a blank taskbar icon, 2026-11-18). The .ico is copied next
+        // to the app for this (csproj Content).
+        string icon = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
+        if (System.IO.File.Exists(icon)) _appWindow.SetIcon(icon);
 
         if (AppWindowTitleBar.IsCustomizationSupported())
         {

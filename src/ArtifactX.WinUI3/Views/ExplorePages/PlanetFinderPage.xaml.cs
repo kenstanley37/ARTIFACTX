@@ -18,18 +18,14 @@ public sealed partial class PlanetFinderPage : Page
         SaveSessionManager.ActiveSessionChanged += OnSessionChanged;
         FishCatchRecorder.SnapshotSeen += OnSnapshotSeen;
         PlanetDetailsService.Changed += OnRecordsChanged;
-        PlanetDetailsService.Captured += OnRecordsChanged;
         PlanetWaterService.Changed += OnRecordsChanged;
-        CreatureListService.Changed += OnRecordsChanged;
         SystemNotesService.Changed += OnSystemChanged;
         Unloaded += (_, _) =>
         {
             SaveSessionManager.ActiveSessionChanged -= OnSessionChanged;
             FishCatchRecorder.SnapshotSeen -= OnSnapshotSeen;
             PlanetDetailsService.Changed -= OnRecordsChanged;
-            PlanetDetailsService.Captured -= OnRecordsChanged;
             PlanetWaterService.Changed -= OnRecordsChanged;
-            CreatureListService.Changed -= OnRecordsChanged;
             SystemNotesService.Changed -= OnSystemChanged;
             ViewModel.Detach();
         };
@@ -41,7 +37,7 @@ public sealed partial class PlanetFinderPage : Page
     private void OnSnapshotSeen(PlanetSnapshot snapshot) => DispatcherQueue.TryEnqueue(() =>
     {
         LiveStatusTxt.Text = $"Following your game · updated {DateTime.Now:t}";
-        ViewModel.Show(snapshot);
+        _ = ViewModel.ShowAsync(snapshot);
     });
 
     private void OnRecordsChanged(ulong system, int planet) => DispatcherQueue.TryEnqueue(ViewModel.Refresh);

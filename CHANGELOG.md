@@ -4,6 +4,25 @@ What changed in each ArtifactX release, written for players. The newest release 
 
 ## Unreleased
 
+## 1.3.0 — 2026-12-02
+
+### Added
+- **Trade Finder** (under Explore): pick an item and see which space stations around you sell it and for how much, cheapest or nearest first, with the portal glyphs to get there. Stock and prices are worked out with the game's own rules and your save's difficulty settings, for systems you haven't visited too. Rebuild your game data once to use it.
+- Current System: **Sold at the station** lists what the system's space station trade terminal sells, worked out with the game's own rules, so you can see it before you fly there: the fixed items every station has, this station's own picks and the trade goods of the system's economy. Each item shows its price. Pirate stations aren't included yet. Rebuild your game data once to see it.
+- Current System: put one of your own screenshots behind the top of the page. Use **Background** in the Current System bar to pick from your No Man's Sky screenshots in Steam or from any picture file, or to remove it. It's one picture for the page, kept as a copy, so it stays even if you delete the screenshot.
+- Current System: **Discover everything** (under System Data) marks every planet, creature, plant and mineral of the system your save is in as discovered, with the names the game gives them; it reads "Everything discovered" once nothing is left. They're added as discoveries you haven't uploaded yet, so you can still upload them in game from the Discoveries page. Update your game data once to include plants and minerals.
+
+### Changed
+- Squadron: each pilot now has a 3D preview of the pilot themselves beside their ship, and the page is laid out like the Frigates page, with the seed explanations moved into (i) tips. The pilot's name and title ("Liquidator Uduoh") sits under their preview, the ship's name under the ship. The slot buttons show each pilot's name too. Find Best Traits picks the traits seed with the best stat card the pilot's rank allows (Unrivaled on every trait for a Class S pilot). Pilot rank is now a list of the classes (C, B, A, S) instead of a number. Below the seeds is the pilot's stat card as the game shows it: their four skills and grades, confirmed kills and notes. It changes as you reroll the traits seed or change the rank. Rebuild your game data to see it.
+- Frigates: the selected frigate's details are laid out as a tidy form, with a 3D preview of its hull beside them and the model and home seeds under it. Organic frigates show the parts their model seed picks. Update your game data once to see the previews.
+- Game screen recording is gone. Planet and system details now come from the game's own generator, and renamed planets from your save, so ArtifactX no longer reads the game screen at all. When you update, it removes what screen reading stored: its screenshots, pictures and reading log, the details it read, and the station trade prices. Everything you typed yourself is kept, and your data is backed up first. Station trade prices will come back once ArtifactX can work them out from the game files. The setting is no longer in Settings, and creature cards no longer have a remove button.
+- The update window is easier to read: the new version's changes show as headings and bullet points in a larger size instead of raw text, with a clearer progress bar while it downloads. It stays open until the update finishes, and Settings > Updates opens the same window.
+
+### Fixed
+- Checked with the latest No Man's Sky update (Holiday Expeditions 2026 7.16, build 187408), and the title bar says so. The game changed a few of its data formats; ArtifactX now reads them all, and your game data doesn't need rebuilding.
+- Leaving the Planet Finder, Creature Finder, Multi-Tool Finder or Trade Finder while it was still searching could make the menu wait a few seconds before going to the next page. A finder now stops searching when you leave it, does its sorting and counting in the background, and leaves part of your processor free. Going back to the Planet Finder in the same region opens straight away instead of working out the planets around you again.
+- ArtifactX's icon could be missing from the taskbar and Alt-Tab. The window now sets it itself.
+
 ## 1.2.2 — 2026-11-25
 
 ### Fixed

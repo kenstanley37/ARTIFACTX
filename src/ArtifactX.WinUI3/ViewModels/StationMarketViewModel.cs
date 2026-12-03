@@ -1,109 +1,104 @@
+using ArtifactX.Core.NmsModels;
+using ArtifactX.Core.Universe;
 using ArtifactX.WinUI3.Services;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.UI.Xaml.Media;
+using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 
 namespace ArtifactX.WinUI3.ViewModels;
 
-/// <summary>One item a place sells: icon, name, "1,200 units · 14 in stock · +3.2%".</summary>
+/// <summary>One item the station's trade terminal sells: icon, name and why it's there.</summary>
 public sealed record MarketCard(ImageSource? Icon, string Name, string Details)
 {
     public string Tooltip => $"{Name}\n{Details}";
 }
 
-/// <summary>Everything one place (the station, or a trading post) sells.</summary>
-public sealed record MarketPlace(string Heading, bool ShowHeading, IReadOnlyList<MarketCard> Items);
-
-/// <summary>One place's price for an item in the comparison table.</summary>
-public sealed record MarketCell(string Price, string Details, bool Cheapest, bool Sold)
-{
-    public Windows.UI.Text.FontWeight PriceWeight => Cheapest ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-
-    /// <summary>The cheapest price in the same green as the parts counts; "not sold" dimmed.</summary>
-    public Brush PriceBrush => Cheapest ? ThemeResources.LevelBrush(0) : ThemeResources.Brush(Sold ? "ThemeTextBrush" : "ThemeTextDimBrush");
-}
-
-public sealed record MarketCompareRow(ImageSource? Icon, string Name, IReadOnlyList<MarketCell> Cells);
-
 /// <summary>
-/// What a system's station and trading posts sell, read off their trade terminals
-/// (SystemMarketService). Each place keeps its own cards; the table compares only what
-/// more than one place sells - a station and a trading post mostly stock different goods,
-/// and a full table was mostly "not sold" cells (2026-10-18). Collapsible, remembered.
+/// What the system's space station trade terminal sells, worked out with the game's own rules
+/// (Core StationTradeStock, issue #9) - no visit or screen reading needed. Depends only on the system and the save's
+/// station layout rule, so it's worked out again only when either changes.
 /// </summary>
 public sealed partial class StationMarketViewModel : ObservableObject
 {
-    private ulong _system;
+    private (ulong System, bool? Legacy, string Shops, string Currency)? _shown;
+    private int _version;
 
-    [ObservableProperty] public partial string Heading { get; private set; } = "SOLD AT THE STATION";
-    [ObservableProperty] public partial string Seen { get; private set; } = "";
-    [ObservableProperty] public partial bool IsEmpty { get; private set; } = true;
-    [ObservableProperty] public partial IReadOnlyList<MarketPlace> Places { get; private set; } = [];
-    [ObservableProperty] public partial IReadOnlyList<string> ComparePlaces { get; private set; } = [];
-    [ObservableProperty] public partial IReadOnlyList<MarketCompareRow> CompareRows { get; private set; } = [];
-    [ObservableProperty] public partial string CompareHeading { get; private set; } = "";
+    [ObservableProperty] public partial string Summary { get; private set; } = "";
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasMessage))] public partial string Message { get; private set; } = "";
+    [ObservableProperty] public partial IReadOnlyList<MarketCard> Items { get; private set; } = [];
 
-    public bool HasCompare => CompareRows.Count > 0;
+    public bool HasMessage => Message.Length > 0;
 
-    partial void OnCompareRowsChanged(IReadOnlyList<MarketCompareRow> value) => OnPropertyChanged(nameof(HasCompare));
-
-    public void Show(ulong system)
+    public async Task UpdateAsync(ulong? system, PlanetSnapshot snapshot)
     {
-        _system = system;
-        var items = SystemMarketService.For(system);
-        IsEmpty = items.Count == 0;
-        Seen = items.Count == 0 ? "" : $"{items.Count} item{(items.Count == 1 ? "" : "s")} · last seen {PlanetText.SeenAgo(items.Max(i => i.SeenAt) ?? "")}";
-        var placeList = items.Select(i => i.Place).Distinct().OrderBy(p => p == "station" ? "" : p, StringComparer.Ordinal).ToList();
-        // "Sold at the station" only when the station is all there is; a trading post makes it the market.
-        Heading = placeList.All(p => p == "station") ? "SOLD AT THE STATION" : "MARKET";
-        bool headings = placeList.Count > 1 || placeList.Any(p => p != "station");
-
-        var places = items.GroupBy(i => i.Place).Select(g => new MarketPlace(
-            (g.Key == "station" ? "Space station" : PlanetText.PlaceName(system, g.Key).Replace("Trading post · ", "Trading post on ")).ToUpperInvariant(),
-            headings,
-            g.Select(item => new MarketCard(
-                CatalogService.TryGet(item.ItemId)?.Icon,
-                item.Name,
-                // Stock before the change: a long word ("Economy Data Unavailable") then only cuts its own end.
-                string.Join(" · ", new[] { $"{item.Price:N0} units", item.Stock > 0 ? $"{item.Stock} in stock" : "", item.Change }.Where(s => s.Length > 0))))
-            .ToList())).ToList();
-        if (Places.Count != places.Count || Places.Zip(places).Any(pair =>
-            pair.First.Heading != pair.Second.Heading || pair.First.ShowHeading != pair.Second.ShowHeading
-            || !pair.First.Items.SequenceEqual(pair.Second.Items))) Places = places;
-
-        var shared = items.GroupBy(i => i.ItemId).Where(g => g.Select(i => i.Place).Distinct().Count() > 1).ToList();
-        CompareHeading = placeList.Count == 2 ? "SOLD AT BOTH" : "SOLD IN MORE THAN ONE PLACE";
-        var comparePlaces = placeList.Select(p => PlanetText.PlaceName(system, p).ToUpperInvariant()).ToList();
-        if (!ComparePlaces.SequenceEqual(comparePlaces)) ComparePlaces = comparePlaces;
-        var compareRows = shared.OrderBy(g => g.First().Name, StringComparer.CurrentCulture).Select(group =>
+        if (system is not ulong address) return;
+        int version = ++_version;
+        try
         {
-            int cheapest = group.Min(i => i.Price);
-            bool single = group.Count(i => i.Price == cheapest) == 1;
-            return new MarketCompareRow(CatalogService.TryGet(group.Key)?.Icon, group.First().Name, placeList.Select(place =>
+            var stationsTask = CatalogService.GetStationEquipmentTablesAsync();
+            var tradeTask = CatalogService.GetTradeStockTablesAsync();
+            await Task.WhenAll(stationsTask, tradeTask);
+            var stations = stationsTask.Result;
+            var trade = tradeTask.Result;
+            var saveInputs = snapshot.EquipmentSaveInputs ?? (await LiveSaveWatcher.GetLatestAsync()).EquipmentSaveInputs;
+            bool? legacy = stations is null ? null : NmsMultiToolGenerationPaths.ReadSavedLegacyStationRule(saveInputs, stations);
+            // What shops never sell depends on the save's Item Shop Availability setting; "Normal" is the game's default.
+            string shops = SaveSessionManager.GetValue(NmsDifficultySettings.ItemShopAvailabilityPath)?.Value<string>() ?? "Normal";
+            string currency = SaveSessionManager.GetValue(NmsDifficultySettings.CurrencyCostPath)?.Value<string>() ?? "Normal";
+            if (version != _version || _shown == (address, legacy, shops, currency)) return;
+
+            if (stations is null || trade is null)
             {
-                var at = group.FirstOrDefault(i => i.Place == place);
-                if (at is null) return new MarketCell("not sold", "", false, false);
-                bool best = single && at.Price == cheapest;
-                return new MarketCell($"{at.Price:N0} units" + (best ? "  · cheapest" : ""),
-                    string.Join(" · ", new[] { at.Change, at.Stock > 0 ? $"{at.Stock} in stock" : "" }.Where(s => s.Length > 0)), best, true);
-            }).ToList());
-        }).ToList();
+                Show(address, legacy, (shops, currency), [], 0, "Rebuild the game data (Settings) to see what the station sells.");
+                return;
+            }
+            var (code, galaxy) = UniverseInfo.Generator(address);
+            var attributes = SystemGenerator.Attributes(code, galaxy);
+            var stock = await Task.Run(() => StationTradeStock.ForSystem(code, galaxy, legacy, shops, currency, stations, trade));
+            if (version != _version) return;
+            if (stock is null)
+            {
+                Show(address, legacy, (shops, currency), [], 0, attributes.Uncharted || attributes.Abandoned ? "This system has no working space station."
+                    : attributes.Pirate ? "What pirate stations sell isn't worked out yet."
+                    : "Your save uses the older station layout, which isn't worked out yet.");
+                return;
+            }
 
-        if (CompareRows.Count != compareRows.Count || CompareRows.Zip(compareRows).Any(pair =>
-            pair.First.Name != pair.Second.Name || !ReferenceEquals(pair.First.Icon, pair.Second.Icon)
-            || !pair.First.Cells.SequenceEqual(pair.Second.Cells))) CompareRows = compareRows;
-
-        _ = WarmIconsAsync(system, items);
+            await CatalogService.WarmCacheAsync(stock.Select(s => s.Id));
+            if (version != _version) return;
+            int unnamed = 0;
+            var cards = stock
+                .OrderBy(s => s.Kind == TradeStockKind.TradeGood ? 0 : s.Always ? 2 : 1)
+                .ThenBy(s => s.Kind)
+                .Select(s =>
+                {
+                    var entry = CatalogService.TryGet(s.Id);
+                    string name = entry?.DisplayName is { Length: > 0 } known ? known : $"Item {++unnamed}";
+                    string why = s.Kind == TradeStockKind.TradeGood ? "Trade good of this system's economy"
+                        : s.Always ? "Every station sells it"
+                        : "This station's pick";
+                    string details = s.BuyPrice is int price ? $"{price:N0} units · {why}" : why;
+                    return new MarketCard(entry?.Icon, name, details);
+                })
+                .ToList();
+            Show(address, legacy, (shops, currency), cards, stock.Count(s => s.Kind == TradeStockKind.TradeGood), "");
+        }
+        catch (Exception error)
+        {
+            Debug.WriteLine($"[StationMarket] Station stock unavailable: {error.Message}");
+        }
     }
 
-    private async Task WarmIconsAsync(ulong system, IReadOnlyList<MarketItem> items)
+    private void Show(ulong system, bool? legacy, (string Shops, string Currency) settings, IReadOnlyList<MarketCard> cards, int goods, string message)
     {
-        var missing = items.Where(i => CatalogService.TryGet(i.ItemId)?.Icon is null).Select(i => i.ItemId).ToList();
-        if (missing.Count == 0) return;
-        await CatalogService.WarmCacheAsync(missing);
-        if (system == _system && missing.Any(id => CatalogService.TryGet(id)?.Icon is not null)) Show(system);
+        _shown = (system, legacy, settings.Shops, settings.Currency);
+        Message = message;
+        Items = cards;
+        Summary = cards.Count == 0 ? "" : $"{cards.Count} items" + (goods > 0 ? $" · {goods} trade good{(goods == 1 ? "" : "s")}" : "");
     }
 }
