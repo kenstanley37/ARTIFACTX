@@ -18,12 +18,17 @@ namespace ArtifactX.GameData;
 /// failed to decode; base building parts, settlement colours, player state, graphics settings changed),
 /// GcDebugOptions' new GUID from upstream MBINCompiler v7.15.0-pre1, which matches every regenerated class checked;
 /// clean build 2026-11-25, pages confirmed working by the owner the same day.
+/// Holiday Expeditions 2026 7.16, build 187408 (Steam 2026-12-02, nomanssky.com/2026/12/holiday-expeditions-2026-7-16):
+/// 13 structures changed (scan events, user settings, GcCreatureGlobals' new SpawnDistanceModifierForCaveOutside
+/// shifted its spawn, temperament/diet description and flag fields); every GUID matches upstream MBINCompiler
+/// v7.15.2-pre1. No field the catalog uses moved: a catalog built before the fix had the same content in every table
+/// (compared 2026-12-02), so the catalog format stays 115.
 /// </summary>
 public static class TestedGameRelease
 {
     public const string Name = "Holiday Expeditions 2026";
-    public const string Version = "7.15.1";
-    public const string Build = "186923";
+    public const string Version = "7.16";
+    public const string Build = "187408";
 
     /// <summary>The release name with its patch number when known: "Forsaken 7.10" or just "Forsaken".</summary>
     public static string Label => Version.Length > 0 ? $"{Name} {Version}" : Name;

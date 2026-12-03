@@ -17,6 +17,7 @@ What changed in each ArtifactX release, written for players. The newest release 
 - The update window is easier to read: the new version's changes show as headings and bullet points in a larger size instead of raw text, with a clearer progress bar while it downloads. It stays open until the update finishes, and Settings > Updates opens the same window.
 
 ### Fixed
+- Checked with the latest No Man's Sky update (Holiday Expeditions 2026 7.16, build 187408), and the title bar says so. The game changed a few of its data formats; ArtifactX now reads them all, and your game data doesn't need rebuilding.
 - Leaving the Planet Finder, Creature Finder, Multi-Tool Finder or Trade Finder while it was still searching could make the menu wait a few seconds before going to the next page. A finder now stops searching when you leave it, does its sorting and counting in the background, and leaves part of your processor free. Going back to the Planet Finder in the same region opens straight away instead of working out the planets around you again.
 - ArtifactX's icon could be missing from the taskbar and Alt-Tab. The window now sets it itself.
 
