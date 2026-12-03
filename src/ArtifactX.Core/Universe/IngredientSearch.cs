@@ -57,7 +57,7 @@ public static class IngredientSearch
         {
             var systems = NearbySystems.Around(start, radius, settings)
                 .Where(s => radius == 0 || s.RegionsAway > 0).ToList();
-            Parallel.ForEach(systems, new ParallelOptions { CancellationToken = cancel }, system =>
+            Parallel.ForEach(systems, ArtifactX.Core.Services.BackgroundParallelism.Options(cancel), system =>
             {
                 var (portal, galaxy) = SystemProfiles.PortalOf(system.SystemAddress);
                 PlanetType[] types;

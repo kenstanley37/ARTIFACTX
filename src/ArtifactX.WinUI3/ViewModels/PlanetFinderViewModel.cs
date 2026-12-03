@@ -4,7 +4,6 @@ using ArtifactX.WinUI3.Services;
 using ArtifactX.WinUI3.ViewModels.ExploreViewModels;
 using CommunityToolkit.Mvvm.ComponentModel;
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -31,31 +30,37 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
     private List<KnownPlanet> _thisSave = new();
     private List<KnownPlanet> _otherSaves = new();
     private List<KnownPlanet> _all = new();
+    /// <summary>Every listed planet's system and planet number, for the pins (<see cref="LoadPinnedAsync"/>).</summary>
+    private HashSet<(ulong System, int Planet)> _allKeys = new();
     private HashSet<ulong> _waterSystems = new();
-    /// <summary>Each listed planet's weather, sentinels, life, resources and infested flag (<see cref="FindFactsAsync"/>).</summary>
+    /// <summary>Each listed planet's weather, sentinels, life, resources and infested flag (<see cref="RefreshAsync"/>).</summary>
     private Dictionary<(ulong System, int Planet), PlanetFinderFacts> _facts = new();
-    private int _factsVersion;
     private PlanetVocabulary? _vocabulary;
     private ulong? _here;
-    private int _loadVersion;
+    private int _loadVersion, _showVersion, _refreshVersion;
     private bool _quiet;
     private CancellationTokenSource? _searchDelay;
+    private CancellationTokenSource? _refreshCancel;
+    /// <summary>
+    /// Cancelled when the page goes (<see cref="Detach"/>): every search the page started stops, and nothing it was
+    /// working out comes back to a page that's gone. Without it, leaving the finder kept the cores and the UI thread
+    /// busy for seconds and the next page waited (the owner, 2026-11-25).
+    /// </summary>
+    private readonly CancellationTokenSource _life = new();
     /// <summary>The galaxy picker follows the player's galaxy (until they pick another one).</summary>
     private bool _galaxyFollowsYou = true;
     private const string MoreFiltersSetting = "PlanetFinderMoreFilters";
     private const string NearbySetting = "PlanetFinderNearby";
-    /// <summary>The bodies worked out around the player (<see cref="LoadNearbyAsync"/>), and for which region and reach.</summary>
-    private List<KnownPlanet> _nearby = new();
-    private (ulong Region, int Reach)? _nearbyFor;
-    private int _nearbyVersion;
+    /// <summary>The bodies worked out around the player (<see cref="LoadNearbyAsync"/>), for which region and reach,
+    /// and the region and reach being worked out now (so a refresh meanwhile doesn't start it again).</summary>
+    private IReadOnlyList<KnownPlanet> _nearby = [];
+    private (ulong Region, int Reach)? _nearbyFor, _nearbyLoading;
+    private CancellationTokenSource? _nearbyCancel;
     /// <summary>Pinned planets outside the saves and the nearby systems (<see cref="LoadPinnedAsync"/>), and the pins
     /// already looked for, so a pin the generator can't place isn't worked out on every refresh.</summary>
     private List<KnownPlanet> _pinnedExtra = new();
     private readonly HashSet<(ulong, int)> _pinsTried = new();
     private int _applyVersion;
-    /// <summary>How many of the nearest systems' undiscovered planets are added (2026-11-14, the owner: half of the
-    /// ~47,000 bodies of the region and its neighbours is plenty): about 24,000 bodies within ~570 ly.</summary>
-    private const int NearbySystemCount = 5000;
     /// <summary>The most result cards built at once: the list is sorted, and a card per body for
     /// tens of thousands of generated planets would stall the page. Filters narrow it.</summary>
     private const int MaxCards = 500;
@@ -103,7 +108,7 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
     [ObservableProperty] public partial bool MineOnly { get; set; }
     /// <summary>The less used filters are open (remembered).</summary>
     [ObservableProperty] public partial bool ShowMoreFilters { get; set; }
-    /// <summary>Which undiscovered planets to add: 0 the <see cref="NearbySystemCount"/> nearest systems' (remembered),
+    /// <summary>Which undiscovered planets to add: 0 the <see cref="NearbyPlanetsService.NearbySystemCount"/> nearest systems' (remembered),
     /// 1 your region's, 2 none (your saves only).</summary>
     [ObservableProperty] public partial int NearbyIndex { get; set; }
     /// <summary>"More filters", or "More filters (2 on)" when some of them are in use, open or not.</summary>
@@ -182,23 +187,34 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
         _ = Task.Delay(250, delay.Token).ContinueWith(_ => Apply(), delay.Token, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
-    public void Detach() => JumpPlanner.RangeChanged -= Apply;
+    /// <summary>The page went: stops everything it started (<see cref="_life"/>).</summary>
+    public void Detach()
+    {
+        JumpPlanner.RangeChanged -= Apply;
+        _searchDelay?.Cancel();
+        _life.Cancel();
+    }
+
+    private bool Gone => _life.IsCancellationRequested;
 
     public async Task LoadAsync()
     {
         int version = ++_loadVersion;
         _vocabulary = await PlanetVocabulary.LoadAsync();
         await SystemNotesService.EnsureDescriptorsAsync();
+        if (Gone) return;
         _otherSaves = new();
-        Show(await LiveSaveWatcher.GetLatestAsync(), force: true);
+        await ShowAsync(await LiveSaveWatcher.GetLatestAsync(), force: true);
         await LoadOtherSavesAsync(version);
     }
 
-    /// <summary>A save the game wrote: new discoveries, and distances from where you are now.</summary>
-    public void Show(PlanetSnapshot snapshot, bool force = false)
+    /// <summary>A save the game wrote: new discoveries, and distances from where you are now. The discoveries are read
+    /// off the UI thread; a newer save wins.</summary>
+    public async Task ShowAsync(PlanetSnapshot snapshot, bool force = false)
     {
-        var planets = NmsPlanets.ReadAll(snapshot.Discoveries);
-        ulong? here = S.ReadSystemAddress(snapshot.Universe);
+        int version = ++_showVersion;
+        var (planets, here) = await Task.Run(() => (NmsPlanets.ReadAll(snapshot.Discoveries), S.ReadSystemAddress(snapshot.Universe)));
+        if (Gone || version != _showVersion) return;
         if (!force && here == _here && planets.Count == _thisSave.Count) return;
         _thisSave = planets;
         _here = here;
@@ -207,25 +223,45 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
 
     private async Task LoadOtherSavesAsync(int version)
     {
-        if (_otherSaves.Count > 0) return;
+        if (_otherSaves.Count > 0 || Gone) return;
         if (SaveSessionManager.ActivePlatformFolder is not string folder || SaveSessionManager.ActiveSlot is not { } slot) return;
         Status = "Reading your other save slots...";
         var others = await KnownPlanetsService.ReadOtherSlotsAsync(folder, slot.SlotId);
-        if (version != _loadVersion) return; // a newer load started meanwhile
+        if (Gone || version != _loadVersion) return; // a newer load started meanwhile
         _otherSaves = others;
         Status = "";
         Refresh();
     }
 
-    /// <summary>The planets changed (or something recorded about them): new filter choices, then the list.</summary>
-    public void Refresh()
+    /// <summary>The planets changed (or something recorded about them): new filter choices and facts, then the list.</summary>
+    public void Refresh() => _ = RefreshAsync();
+
+    /// <summary>
+    /// Puts the saves', nearby and pinned planets together, works out each one's facts (weather, sentinels, life,
+    /// resources, infested: the save records almost none of it, so they come from the game's generator,
+    /// PlanetFinderFactsService) and every picker's choices, all off the UI thread: tens of thousands of bodies, and
+    /// a refresh comes after each step of loading. A newer refresh cancels an older one. Then the list.
+    /// </summary>
+    private async Task RefreshAsync()
     {
-        var known = _thisSave.Concat(_otherSaves).GroupBy(p => p.Address).Select(g => g.First()).ToList();
-        var have = known.Select(p => (p.SystemAddress, p.PlanetIndex)).ToHashSet();
-        var nearby = _nearby.Where(p => have.Add((p.SystemAddress, p.PlanetIndex))).ToList();
-        _all = [.. known, .. nearby, .. _pinnedExtra.Where(p => have.Add((p.SystemAddress, p.PlanetIndex)))];
-        FillChoices();
-        _ = FindFactsAsync();
+        if (Gone) return;
+        int version = ++_refreshVersion;
+        _refreshCancel?.Cancel();
+        var cancel = (_refreshCancel = CancellationTokenSource.CreateLinkedTokenSource(_life.Token)).Token;
+        var (thisSave, otherSaves, nearby, pinnedExtra) = (_thisSave, _otherSaves, _nearby, _pinnedExtra);
+        var words = _vocabulary?.Words ?? [];
+        await PlanetTypesService.EnsureLoadedAsync();
+        var itemNames = await CatalogService.GetItemNamesAsync();
+        if (cancel.IsCancellationRequested) return;
+        RefreshResult built;
+        try { built = await Task.Run(() => Build(thisSave, otherSaves, nearby, pinnedExtra, words, itemNames, cancel), cancel); }
+        catch (OperationCanceledException) { return; }
+        if (version != _refreshVersion || cancel.IsCancellationRequested) return;
+        _all = built.All;
+        _allKeys = built.Keys;
+        _facts = built.Facts;
+        _waterSystems = built.Water;
+        ShowChoices(built);
         Apply();
         _ = LoadNearbyAsync();
         _ = LoadPinnedAsync();
@@ -237,7 +273,7 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
     /// </summary>
     private async Task LoadPinnedAsync()
     {
-        var have = _all.Select(p => (p.SystemAddress, p.PlanetIndex)).ToHashSet();
+        var have = _allKeys;
         var missing = PlanetPinService.Snapshot().Where(p => !have.Contains(p) && _pinsTried.Add(p)).ToList();
         if (missing.Count == 0) return;
         await PlanetTypesService.EnsureLoadedAsync();
@@ -247,7 +283,7 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
             var wanted = g.Select(p => p.Planet).ToHashSet();
             return PlanetTypesService.Undiscovered(g.Key, Array.Empty<int>()).Where(b => wanted.Contains(b.PlanetIndex)).ToList();
         }).ToList());
-        if (found.Count == 0) return;
+        if (found.Count == 0 || Gone) return;
         _pinnedExtra = [.. _pinnedExtra, .. found];
         Refresh();
     }
@@ -261,87 +297,183 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Every body in the <see cref="NearbySystemCount"/> systems nearest the player (or the player's region,
-    /// <see cref="NearbyIndex"/>), from the game's generator (NearbySystems, PlanetTypesService.Undiscovered: the same port the Ingredient Finder
-    /// searches with), worked out off the UI thread and again only when the player reaches another region. A save
-    /// keeps a limited number of discoveries, so older ones drop out and a region can't be mapped from the save alone
-    /// (the owner, 2026-11-14).
+    /// Every body in the <see cref="NearbyPlanetsService.NearbySystemCount"/> systems nearest the player (or the
+    /// player's region, <see cref="NearbyIndex"/>), from NearbyPlanetsService, which keeps them between visits; worked
+    /// out again only when the player reaches another region. A save keeps a limited number of discoveries, so older
+    /// ones drop out and a region can't be mapped from the save alone (the owner, 2026-11-14). A refresh while they're
+    /// being worked out doesn't start again; another region or reach cancels the older run.
     /// </summary>
     private async Task LoadNearbyAsync()
     {
+        if (Gone) return;
         int reach = NearbyIndex switch { 0 => 1, 1 => 0, _ => -1 };
-        ulong from = _here ?? 0;
         (ulong, int)? want = _here is ulong here && reach >= 0 ? (RegionMapService.RegionKey(here), reach) : null;
-        if (want == _nearbyFor) return;
-        int version = ++_nearbyVersion;
-        if (want is not (ulong region, int radius))
+        if (want == _nearbyFor || (want is not null && want == _nearbyLoading)) return;
+        _nearbyCancel?.Cancel();
+        _nearbyLoading = want;
+        if (want is null || _here is not ulong from)
         {
             _nearbyFor = null;
-            if (_nearby.Count > 0) { _nearby = new(); Refresh(); }
+            if (_nearby.Count > 0) { _nearby = []; Refresh(); }
             return;
         }
-        await PlanetTypesService.EnsureLoadedAsync();
-        if (await CatalogService.GetGalaxyGenerationSettingsAsync() is not { } settings) return;
-        if (version != _nearbyVersion) return;
+        var cancel = (_nearbyCancel = CancellationTokenSource.CreateLinkedTokenSource(_life.Token)).Token;
         Status = "Working out the planets around you...";
-        var found = await Task.Run(() =>
-        {
-            var bodies = new ConcurrentBag<KnownPlanet>();
-            // The region and the ones around hold ~10,000 systems; the nearest 5,000 give ~24,000 bodies (build
-            // 185034, 2026-11-14: their types in ~0.2 s, their weather, life and sentinels in 29 ms more).
-            var systems = NearbySystems.Around(from, radius, settings);
-            if (radius > 0)
-                systems = systems.OrderBy(s => NmsPlanets.DistanceLightYears(from, s.SystemAddress) ?? double.MaxValue).Take(NearbySystemCount);
-            Parallel.ForEach(systems, system =>
-            {
-                UniverseInfo.For(system.SystemAddress); // the star, economy and race pickers read these on the UI thread
-                foreach (var body in PlanetTypesService.Undiscovered(system.SystemAddress, Array.Empty<int>())) bodies.Add(body);
-            });
-            return bodies.ToList();
-        });
-        if (version != _nearbyVersion) return;
+        IReadOnlyList<KnownPlanet>? found;
+        try { found = await NearbyPlanetsService.GetAsync(from, reach, cancel); }
+        catch (OperationCanceledException) { return; }
+        if (cancel.IsCancellationRequested) return;
+        _nearbyLoading = null;
         Status = "";
+        if (found is null) return;
         _nearby = found;
         _nearbyFor = want;
         Refresh();
     }
 
-    /// <summary>
-    /// Each listed planet's weather, sentinels, life, resources and whether it's infested (the infested variant of its
-    /// type, where Whispering Eggs and ground worms are - <see cref="NmsPlanets.InfestedSubType"/>): the save records
-    /// almost none of it, so it comes from the game's generator (PlanetFinderFactsService), off the UI thread. Then the
-    /// planet pickers' choices, counted in planets, and the list.
-    /// </summary>
-    private async Task FindFactsAsync()
+    /// <summary>What <see cref="Build"/> worked out off the UI thread: the planets, their facts, and every picker's
+    /// choices, counted in planets.</summary>
+    private sealed class RefreshResult
     {
-        int version = ++_factsVersion;
-        var planets = _all;
-        var words = _vocabulary?.Words ?? [];
-        await PlanetTypesService.EnsureLoadedAsync();
-        var itemNames = await CatalogService.GetItemNamesAsync();
-        var facts = await Task.Run(() => PlanetFinderFactsService.Build(planets, words, itemNames));
-        if (version != _factsVersion) return;
-        _facts = facts;
-        var all = facts.Values.ToList();
+        public required List<KnownPlanet> All { get; init; }
+        public required HashSet<(ulong System, int Planet)> Keys { get; init; }
+        public required Dictionary<(ulong System, int Planet), PlanetFinderFacts> Facts { get; init; }
+        public required HashSet<ulong> Water { get; init; }
+        public required List<ChoiceItem> Regions { get; init; }
+        public required List<ChoiceItem> Galaxies { get; init; }
+        public required List<ChoiceItem> Stars { get; init; }
+        public required List<ChoiceItem> Economies { get; init; }
+        public required List<ChoiceItem> Wealths { get; init; }
+        public required List<ChoiceItem> Conflicts { get; init; }
+        public required List<ChoiceItem> Races { get; init; }
+        public required List<ChoiceItem> Ships { get; init; }
+        public required List<ChoiceItem> Weathers { get; init; }
+        public required List<ChoiceItem> SentinelLevels { get; init; }
+        public required List<ChoiceItem> Floras { get; init; }
+        public required List<ChoiceItem> Faunas { get; init; }
+        public required List<ChoiceItem> Resources { get; init; }
+        public required int Dissonant { get; init; }
+        public required int Moons { get; init; }
+        public required bool AnyInfested { get; init; }
+        public required bool AnyParadise { get; init; }
+    }
 
-        IEnumerable<ChoiceItem> Ordered(IEnumerable<string> values, string[] order) => values.Where(v => v.Length > 0)
+    /// <summary>The work of <see cref="RefreshAsync"/>, off the UI thread (it reads only thread-safe caches).</summary>
+    private static RefreshResult Build(List<KnownPlanet> thisSave, List<KnownPlanet> otherSaves, IReadOnlyList<KnownPlanet> nearby,
+        List<KnownPlanet> pinnedExtra, IReadOnlyList<(string Word, string Group, string Tier)> words,
+        IReadOnlyDictionary<string, string> itemNames, CancellationToken cancel)
+    {
+        var known = thisSave.Concat(otherSaves).GroupBy(p => p.Address).Select(g => g.First()).ToList();
+        var have = known.Select(p => (p.SystemAddress, p.PlanetIndex)).ToHashSet();
+        var extra = nearby.Where(p => have.Add((p.SystemAddress, p.PlanetIndex))).ToList();
+        List<KnownPlanet> all = [.. known, .. extra, .. pinnedExtra.Where(p => have.Add((p.SystemAddress, p.PlanetIndex)))];
+        cancel.ThrowIfCancellationRequested();
+
+        var regions = all.GroupBy(p => RegionMapService.RegionKey(p.SystemAddress))
+            .OrderByDescending(g => g.Count()).ThenBy(g => UniverseInfo.Region(g.First().SystemAddress), StringComparer.CurrentCulture)
+            .Select(g => new ChoiceItem($"{UniverseInfo.Region(g.First().SystemAddress)} ({g.Count():N0})", g.Key.ToString(CultureInfo.InvariantCulture))).ToList();
+        var galaxies = all.GroupBy(p => p.Galaxy).OrderBy(g => g.Key)
+            .Select(g => new ChoiceItem($"{PlanetText.GalaxyLabel(g.Key)} · {g.Count():N0}", g.Key.ToString(CultureInfo.InvariantCulture))).ToList();
+
+        // Star, economy, wealth, conflict and race come from the game's generator for every
+        // planet the finder knows (the player's notes override), counted in planets.
+        var systems = all.GroupBy(p => p.SystemAddress).Select(g => (System: g.Key, Planets: g.Count())).ToList();
+        List<ChoiceItem> Known(Func<ulong, string> value) => systems
+            .Select(s => (Value: value(s.System), s.Planets)).Where(v => v.Value.Length > 0 && v.Value != "None")
+            .GroupBy(v => v.Value).Select(g => (g.Key, Count: g.Sum(v => v.Planets)))
+            .OrderByDescending(g => g.Count).ThenBy(g => g.Key, StringComparer.CurrentCultureIgnoreCase)
+            .Select(g => new ChoiceItem($"{g.Key} ({g.Count:N0})", g.Key)).ToList();
+        var stars = Known(PlanetText.StarOf);
+        var economies = Known(UniverseInfo.Economy);
+        var wealths = Known(UniverseInfo.Wealth);
+        var conflicts = Known(UniverseInfo.Conflict);
+        var races = Known(PlanetText.RaceOf);
+        cancel.ThrowIfCancellationRequested();
+
+        // Ships seen: only what's been recorded.
+        var notes = SystemNotesService.All;
+        var ships = notes.SelectMany(n => n.Ships).Where(v => v.Length > 0)
+            .GroupBy(v => v).OrderBy(g => g.Key, StringComparer.CurrentCultureIgnoreCase)
+            .Select(g => new ChoiceItem($"{g.Key} ({g.Count():N0})", g.Key)).ToList();
+
+        // Systems known to have water: recorded as such (a Galaxy Map card, or the player's notes), a Water World among
+        // their planets, or a fish caught on one of them - you can't catch a fish without water (Waterworld, 2026-10-18).
+        var water = all.GroupBy(p => p.SystemAddress)
+            .Where(system => SystemNotesService.Get(system.Key)?.Water == true
+                || system.Any(p => p.TypeName == "Water World" || PlanetWaterService.Get(p.SystemAddress, p.PlanetIndex) == true
+                    || FishCatchService.CaughtOn(p.SystemAddress, p.PlanetIndex).Count > 0))
+            .Select(system => system.Key).ToHashSet();
+        cancel.ThrowIfCancellationRequested();
+
+        // Each planet's weather, sentinels, life, resources and whether it's infested (the infested variant of its
+        // type, where Whispering Eggs and ground worms are - NmsPlanets.InfestedSubType), from the game's generator.
+        var facts = PlanetFinderFactsService.Build(all, words, itemNames);
+        var values = facts.Values.ToList();
+        List<ChoiceItem> Ordered(IEnumerable<string> picked, string[] order) => picked.Where(v => v.Length > 0)
             .GroupBy(v => v).OrderBy(g => Array.IndexOf(order, g.Key) is int i and >= 0 ? i : order.Length).ThenBy(g => g.Key, StringComparer.CurrentCultureIgnoreCase)
-            .Select(g => new ChoiceItem($"{FactLabel(g.Key)} ({g.Count():N0})", g.Key));
-        Weather.Refill("Any", Ordered(all.Select(f => f.Weather), PlanetFinderFactsService.WeatherOrder));
-        Sentinels.Refill("Any", Ordered(all.Select(f => f.Sentinels), PlanetFinderFactsService.SentinelOrder));
-        Flora.Refill("Any", Ordered(all.Select(f => f.Flora), PlanetFinderFactsService.LifeOrder));
-        Fauna.Refill("Any", Ordered(all.Select(f => f.Fauna), PlanetFinderFactsService.LifeOrder));
-        Resource.Refill("Any", all.SelectMany(f => f.Resources).Where(r => r.Length > 0).GroupBy(r => r, StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.CurrentCultureIgnoreCase)
-            .Select(g => new ChoiceItem($"{g.Key} ({g.Count():N0})", g.Key)));
+            .Select(g => new ChoiceItem($"{FactLabel(g.Key)} ({g.Count():N0})", g.Key)).ToList();
 
-        ShowInfested = all.Any(f => f.Infested);
-        ShowParadise = all.Any(f => f.Paradise);
+        return new RefreshResult
+        {
+            All = all,
+            Keys = have,
+            Facts = facts,
+            Water = water,
+            Regions = regions,
+            Galaxies = galaxies,
+            Stars = stars,
+            Economies = economies,
+            Wealths = wealths,
+            Conflicts = conflicts,
+            Races = races,
+            Ships = ships,
+            Weathers = Ordered(values.Select(f => f.Weather), PlanetFinderFactsService.WeatherOrder),
+            SentinelLevels = Ordered(values.Select(f => f.Sentinels), PlanetFinderFactsService.SentinelOrder),
+            Floras = Ordered(values.Select(f => f.Flora), PlanetFinderFactsService.LifeOrder),
+            Faunas = Ordered(values.Select(f => f.Fauna), PlanetFinderFactsService.LifeOrder),
+            Resources = values.SelectMany(f => f.Resources).Where(r => r.Length > 0).GroupBy(r => r, StringComparer.OrdinalIgnoreCase)
+                .OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.CurrentCultureIgnoreCase)
+                .Select(g => new ChoiceItem($"{g.Key} ({g.Count():N0})", g.Key)).ToList(),
+            Dissonant = notes.Count(n => n.Dissonant),
+            Moons = notes.Count(n => n.Moons is not null),
+            AnyInfested = values.Any(f => f.Infested),
+            AnyParadise = values.Any(f => f.Paradise),
+        };
+    }
+
+    /// <summary>Puts <see cref="Build"/>'s choices in the pickers (keeping what's picked) and the toggles' labels.</summary>
+    private void ShowChoices(RefreshResult built)
+    {
+        Region.Refill("All regions", built.Regions);
+        Galaxy.Refill("All galaxies", built.Galaxies);
+        FollowGalaxy();
+        Star.Refill("Any", built.Stars);
+        Economy.Refill("Any", built.Economies);
+        Wealth.Refill("Any", built.Wealths);
+        Conflict.Refill("Any", built.Conflicts);
+        Race.Refill("Any", built.Races);
+        Ship.Refill("Any", built.Ships);
+        Weather.Refill("Any", built.Weathers);
+        Sentinels.Refill("Any", built.SentinelLevels);
+        Flora.Refill("Any", built.Floras);
+        Fauna.Refill("Any", built.Faunas);
+        Resource.Refill("Any", built.Resources);
+
         _quiet = true;
+        int water = built.Water.Count, dissonant = built.Dissonant;
+        WaterLabel = $"Water ({water} {(water == 1 ? "system" : "systems")})";
+        ShowWater = water > 0;
+        if (water == 0) WaterOnly = false;
+        DissonantLabel = $"Dissonant ({dissonant} {(dissonant == 1 ? "system" : "systems")})";
+        ShowDissonant = dissonant > 0;
+        if (dissonant == 0) DissonantOnly = false;
+        ShowBodies = built.Moons > 0;
+        if (built.Moons == 0) BodiesIndex = 0;
+        ShowInfested = built.AnyInfested;
+        ShowParadise = built.AnyParadise;
         if (!ShowInfested) InfestedOnly = false;
         if (!ShowParadise) ParadiseOnly = false;
         _quiet = false;
-        Apply(); // the planet type, infested and paradise counts
     }
 
     /// <summary>A planet picker choice's words: the weather levels spelled out ("No storms"), others as they are.</summary>
@@ -352,58 +484,6 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
         PlanetFinderFactsService.Extreme => "Extreme weather",
         _ => value,
     };
-
-    private void FillChoices()
-    {
-        Region.Refill("All regions", _all.GroupBy(p => RegionMapService.RegionKey(p.SystemAddress))
-            .OrderByDescending(g => g.Count()).ThenBy(g => UniverseInfo.Region(g.First().SystemAddress), StringComparer.CurrentCulture)
-            .Select(g => new ChoiceItem($"{UniverseInfo.Region(g.First().SystemAddress)} ({g.Count():N0})", g.Key.ToString(CultureInfo.InvariantCulture))));
-        Galaxy.Refill("All galaxies", _all.GroupBy(p => p.Galaxy).OrderBy(g => g.Key)
-            .Select(g => new ChoiceItem($"{PlanetText.GalaxyLabel(g.Key)} · {g.Count():N0}", g.Key.ToString(CultureInfo.InvariantCulture))));
-        FollowGalaxy();
-
-        // Star, economy, wealth, conflict and race come from the game's generator for every
-        // planet the finder knows (the player's notes override), counted in planets.
-        var systems = _all.GroupBy(p => p.SystemAddress).Select(g => (System: g.Key, Planets: g.Count())).ToList();
-        IEnumerable<ChoiceItem> Known(Func<ulong, string> value) => systems
-            .Select(s => (Value: value(s.System), s.Planets)).Where(v => v.Value.Length > 0 && v.Value != "None")
-            .GroupBy(v => v.Value).Select(g => (g.Key, Count: g.Sum(v => v.Planets)))
-            .OrderByDescending(g => g.Count).ThenBy(g => g.Key, StringComparer.CurrentCultureIgnoreCase)
-            .Select(g => new ChoiceItem($"{g.Key} ({g.Count:N0})", g.Key));
-        Star.Refill("Any", Known(PlanetText.StarOf));
-        Economy.Refill("Any", Known(UniverseInfo.Economy));
-        Wealth.Refill("Any", Known(UniverseInfo.Wealth));
-        Conflict.Refill("Any", Known(UniverseInfo.Conflict));
-        Race.Refill("Any", Known(PlanetText.RaceOf));
-
-        // Ships seen: only what's been recorded. The planet pickers fill when the facts are worked out (FindFactsAsync).
-        var notes = SystemNotesService.All;
-        Ship.Refill("Any", notes.SelectMany(n => n.Ships).Where(v => v.Length > 0)
-            .GroupBy(v => v).OrderBy(g => g.Key, StringComparer.CurrentCultureIgnoreCase)
-            .Select(g => new ChoiceItem($"{g.Key} ({g.Count():N0})", g.Key)));
-
-        _quiet = true;
-        _waterSystems = WaterSystems();
-        int water = _waterSystems.Count, dissonant = notes.Count(n => n.Dissonant), moons = notes.Count(n => n.Moons is not null);
-        WaterLabel = $"Water ({water} {(water == 1 ? "system" : "systems")})";
-        ShowWater = water > 0;
-        if (water == 0) WaterOnly = false;
-        DissonantLabel = $"Dissonant ({dissonant} {(dissonant == 1 ? "system" : "systems")})";
-        ShowDissonant = dissonant > 0;
-        if (dissonant == 0) DissonantOnly = false;
-        ShowBodies = moons > 0;
-        if (moons == 0) BodiesIndex = 0;
-        _quiet = false;
-    }
-
-    /// <summary>Systems known to have water: recorded as such (a Galaxy Map card, or the player's
-    /// notes), a Water World among their planets, or a fish caught on one of them - you can't
-    /// catch a fish without water (Waterworld, 2026-10-18).</summary>
-    private HashSet<ulong> WaterSystems() => _all.GroupBy(p => p.SystemAddress)
-        .Where(system => SystemNotesService.Get(system.Key)?.Water == true
-            || system.Any(p => p.TypeName == "Water World" || PlanetWaterService.Get(p.SystemAddress, p.PlanetIndex) == true
-                || FishCatchService.CaughtOn(p.SystemAddress, p.PlanetIndex).Count > 0))
-        .Select(system => system.Key).ToHashSet();
 
     /// <summary>Back to the whole list in one click (2026-10-13: a search left in the box quietly
     /// hid nearly every planet), in the galaxy the player is in. Keeps the sort and hyperdrive range.</summary>
@@ -449,7 +529,7 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
     /// </summary>
     private async Task ApplyAsync()
     {
-        if (_quiet) return;
+        if (_quiet || Gone) return;
         int version = ++_applyVersion;
         bool hauntedOnly = Type.Value == HauntedType;
         int type = int.TryParse(Type.Value, out int t) ? t : -1;
@@ -473,7 +553,7 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
         MoreFiltersLabel = more > 0 ? $"More filters ({more} on)" : "More filters";
         ActiveFilters = more + new[] { search.Length > 0, type >= 0 || hauntedOnly, rings, infestedOnly, paradiseOnly }.Count(on => on);
 
-        var (pinned, shown, total, typeCounts, infestedCount, ringsCount, paradiseCount) = await Task.Run(() =>
+        var (pinnedCount, cards, total, typeCounts, infestedCount, ringsCount, paradiseCount) = await Task.Run(() =>
         {
             PlanetFinderFacts? Facts(KnownPlanet p) => facts.TryGetValue((p.SystemAddress, p.PlanetIndex), out var f) ? f : null;
             bool TypeOk(KnownPlanet p) => (type < 0 || p.BiomeIndex == type) && (!hauntedOnly || NmsPlanets.IsHaunted(p.BiomeIndex));
@@ -532,10 +612,13 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
                 3 => filtered.OrderBy(x => NmsPlanets.DistanceToCoreLightYears(x.Planet.Address)),
                 _ => filtered.OrderBy(x => x.Distance ?? double.MaxValue).ThenByDescending(x => x.Planet.DiscoveredUnixSeconds),
             }).ToList();
-            // What the cards read that the generator works out (the descriptor needs the system's profile), done here.
-            foreach (var (p, _) in pinned.Concat(ordered.Take(MaxCards))) PlanetTypesService.Descriptor(p.SystemAddress, p.PlanetIndex);
-            return (pinned, ordered.Take(MaxCards).ToList(), ordered.Count, typeCounts, infestedCount, ringsCount, paradiseCount);
+            // The cards are made here too (what they read the generator works out; their brushes wait for the UI thread).
+            var cards = pinned.Select(x => (x.Planet, x.Distance, Pinned: true))
+                .Concat(ordered.Take(MaxCards).Select(x => (x.Planet, x.Distance, Pinned: false)))
+                .Select(x => new PlanetRowViewModel(x.Planet, here, x.Distance, Facts(x.Planet), x.Pinned)).ToList();
+            return (pinned.Count, cards, ordered.Count, typeCounts, infestedCount, ringsCount, paradiseCount);
         });
+        if (Gone) return;
         if (version != _applyVersion) return;
         _quiet = true;
         FillTypes(typeCounts);
@@ -543,11 +626,10 @@ public sealed partial class PlanetFinderViewModel : ObservableObject
         InfestedLabel = $"Infested ({infestedCount:N0} {(infestedCount == 1 ? "planet" : "planets")})";
         RingsLabel = $"Rings only ({ringsCount:N0})";
         ParadiseLabel = $"Paradise ({paradiseCount:N0})";
-        Results = pinned.Select(x => (x.Planet, x.Distance, Pinned: true)).Concat(shown.Select(x => (x.Planet, x.Distance, Pinned: false)))
-            .Select(x => new PlanetRowViewModel(x.Planet, here, x.Distance,
-                facts.TryGetValue((x.Planet.SystemAddress, x.Planet.PlanetIndex), out var f) ? f : null, x.Pinned)).ToList();
-        ResultCount = (total + pinned.Count == all.Count ? $"{total:N0} planets" : $"{total:N0} of {all.Count:N0} planets")
-            + (pinned.Count > 0 ? $" · {pinned.Count:N0} pinned" : "");
-        ShownNote = total > shown.Count ? $"Showing the first {shown.Count:N0} of {total:N0}. Pick a planet type or other filters to narrow the list." : "";
+        Results = cards;
+        int shown = cards.Count - pinnedCount;
+        ResultCount = (total + pinnedCount == all.Count ? $"{total:N0} planets" : $"{total:N0} of {all.Count:N0} planets")
+            + (pinnedCount > 0 ? $" · {pinnedCount:N0} pinned" : "");
+        ShownNote = total > shown ? $"Showing the first {shown:N0} of {total:N0}. Pick a planet type or other filters to narrow the list." : "";
     }
 }

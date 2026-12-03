@@ -40,7 +40,7 @@ public static class TradeFinderService
             var systems = NearbySystems.Around(start, regionRadius, settings).ToList();
             var found = new ConcurrentBag<TradeFinderStation>();
             int done = 0;
-            Parallel.ForEach(systems, new ParallelOptions { CancellationToken = cancel }, system =>
+            Parallel.ForEach(systems, ArtifactX.Core.Services.BackgroundParallelism.Options(cancel), system =>
             {
                 ulong address = system.SystemAddress & ~(0xFUL << 52);
                 var (portal, galaxy) = SystemProfiles.PortalOf(address);

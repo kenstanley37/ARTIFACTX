@@ -41,7 +41,7 @@ public static class MultiToolFinderService
             var systems = NearbySystems.Around(start, regionRadius, settings).ToList();
             var found = new ConcurrentBag<CabinetMultiToolFind>();
             int done = 0;
-            Parallel.ForEach(systems, new ParallelOptions { CancellationToken = cancel }, system =>
+            Parallel.ForEach(systems, ArtifactX.Core.Services.BackgroundParallelism.Options(cancel), system =>
             {
                 foreach (var find in CabinetMultiToolSearch.InSystem(system.SystemAddress, legacy, stations, inventory, kinds,
                              key => words.GetValueOrDefault(key)))

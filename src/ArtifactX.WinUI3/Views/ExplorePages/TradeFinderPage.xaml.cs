@@ -19,6 +19,7 @@ public sealed partial class TradeFinderPage : Page
         {
             SaveSessionManager.ActiveSessionChanged -= OnSessionChanged;
             FishCatchRecorder.SnapshotSeen -= OnSnapshotSeen;
+            ViewModel.Detach();
         };
         if (SaveSessionManager.IsSaveLoaded) _ = ViewModel.LoadAsync();
     }
