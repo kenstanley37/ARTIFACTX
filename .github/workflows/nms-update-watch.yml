@@ -1,0 +1,26 @@
+name: NMS update watch
+
+# Opens an issue when No Man's Sky gets a new Steam build (see .github/scripts/nms_update_watch.py).
+# Scheduled workflows run from the default branch (main) only.
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  check:
+    name: Check Steam build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for a new NMS build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 .github/scripts/nms_update_watch.py
